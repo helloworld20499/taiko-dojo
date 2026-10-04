@@ -5,10 +5,12 @@ const close = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-7, `${a} 
 function isolate(b: Battle) { b.enemies.slice(1).forEach(e => e.hp = 0); }
 function enemyPlan(b: Battle, destination: Point, action: Action = 'defend', facing = b.enemies[0].facing) { b.enemyPlans.ronin1 = { destination, action, facing }; }
 function prepare(b: Battle, action: Action, destination?: Point, facing?: number) {
-  if (destination) assert.equal(movePlayer(b, destination), true);
+  if (!destination) { assert.equal(selectAction(b, action), null); return; }
+  assert.equal(movePlayer(b, destination), true);
   assert.equal(finishMove(b), true);
   if (b.planningStep === 'facing') { if (facing !== undefined) assert.equal(setFacing(b, facing), true); assert.equal(lockFacing(b), true); }
-  assert.equal(selectAction(b, action), null);
+  assert.equal(b.playerPlan.action, 'attack');
+  assert.equal(action, 'attack');
 }
 function resolve(b: Battle) { assert.equal(commitRound(b).ok, true); return resolveActions(b); }
 
@@ -28,12 +30,12 @@ test('drag projection clamps to movement circle and arena for all edges', () => 
 });
 test('movement preview never mutates actual position, energy or enemy plans', () => {
   const b = createBattle(), plans = JSON.stringify(b.enemyPlans);
-  movePlayer(b, { x: 6.2, y: 5.6 }); finishMove(b); setFacing(b, .43); lockFacing(b); selectAction(b, 'thrust');
+  movePlayer(b, { x: 6.2, y: 5.6 }); finishMove(b); setFacing(b, .43); lockFacing(b);
   assert.equal(b.player.x, 5); assert.equal(b.player.energy, 3); assert.equal(JSON.stringify(b.enemyPlans), plans);
   undoMove(b); assert.deepEqual(b.playerPlan.destination, { x: 5, y: 6 }); assert.equal(b.planningStep, 'move'); assert.equal(b.playerPlan.action, null); close(b.playerPlan.facing, b.player.facing);
 });
 test('only moved fighters can choose facing; locking prevents turns and movement', () => {
-  const b = createBattle(); assert.equal(setFacing(b, 0), false); assert.ok(selectAction(b, 'attack'));
+  const b = createBattle(); assert.equal(setFacing(b, 0), false); assert.equal(b.playerPlan.action, null);
   movePlayer(b, { x: 5.5, y: 6 }); finishMove(b); assert.equal(b.planningStep, 'facing');
   assert.equal(setFacing(b, .63), true); assert.equal(selectAction(b, 'attack') !== null, true); assert.equal(commitRound(b).ok, false);
   lockFacing(b); assert.equal(setFacing(b, 2), false); assert.equal(movePlayer(b, { x: 6, y: 6 }), false); close(b.playerPlan.facing, .63);
@@ -44,11 +46,11 @@ test('stationary action retains current facing and rejects a tampered stationary
   b.playerPlan.facing = 0; assert.equal(commitRound(b).ok, false); assert.equal(b.phase, 'planning'); assert.equal(b.player.x, 5);
 });
 test('all movement values can share exactly the requested destination without displacement', () => {
-  const b = createBattle(); const destination = { x: 5, y: 3.3 }; prepare(b, 'crescent', destination, .3);
+  const b = createBattle(); const destination = { x: 5, y: 3.3 }; prepare(b, 'attack', destination, .3);
   Object.assign(b.enemies[0], { x: 4, y: 3.3, move: 1 }); Object.assign(b.enemies[1], { x: 6, y: 3.3, move: 2 }); Object.assign(b.enemies[2], { x: 5, y: 2.3, move: 3 });
-  for (const e of b.enemies) b.enemyPlans[e.id] = { destination, facing: 0, action: 'defend' };
+  for (const e of b.enemies) b.enemyPlans[e.id] = { destination, facing: 0, action: 'attack' };
   const moves = commitRound(b).moves; assert.equal(moves.length, 4); for (const m of moves) assert.deepEqual(m.to, destination);
-  const event = resolveActions(b)[0]; assert.equal(event.hits.length, 3); assert.equal(b.player.hp, 100);
+  const event = resolveActions(b)[0]; assert.equal(event.hits.length, 3); assert.equal(b.player.hp, 68);
 });
 test('ordinary slash hits every overlapping opponent while caster remains immune', () => {
   const b = createBattle(); for (const e of b.enemies) { Object.assign(e, { x: 5, y: 6 }); b.enemyPlans[e.id] = { destination: { x: 5, y: 6 }, facing: e.facing, action: 'defend' }; }
@@ -70,15 +72,34 @@ test('thrust uses a rotated rectangle and does not hit behind the caster', () =>
   assert.equal(inAttackRange(f, { x: 4.3, y: 7 }, 'thrust'), true); assert.equal(inAttackRange(f, { x: 4.301, y: 6 }, 'thrust'), false);
   assert.equal(inAttackRange(f, { x: 4, y: 3.99 }, 'thrust'), false); assert.equal(inAttackRange(f, { x: 4, y: 7.01 }, 'thrust'), false);
 });
-test('a missed skill still executes fractional movement, locked facing and energy cost', () => {
-  const b = createBattle(); isolate(b); enemyPlan(b, { x: 3, y: 2 }); prepare(b, 'thrust', { x: 6.25, y: 6.5 }, .4);
-  const events = resolve(b); assert.equal(events[0].missed, true); close(b.player.x, 6.25); close(b.player.y, 6.5); close(b.player.facing, .4); assert.equal(events[0].energyCost, 2); assert.equal(b.player.energy, 2);
+test('missed movement attack retains fractional destination and facing', () => {
+  const b = createBattle(); isolate(b); enemyPlan(b, { x: 3, y: 2 }); prepare(b, 'attack', { x: 6.25, y: 6.5 }, .4);
+  const events = resolve(b); assert.equal(events[0].missed, true); close(b.player.x, 6.25); close(b.player.y, 6.5); close(b.player.facing, .4);
+  assert.equal(events[0].action, 'attack'); assert.equal(events[0].energyCost, 0);
   nextRound(b); assert.deepEqual(b.playerPlan.destination, { x: 6.25, y: 6.5 }); close(b.playerPlan.facing, .4);
 });
+test('stationary missed skill spends energy and never moves or turns', () => {
+  const b=createBattle(); isolate(b); prepare(b,'thrust'); const event=resolve(b)[0];
+  assert.equal(event.missed,true); assert.equal(event.energyCost,2); assert.equal(b.player.energy,2);
+  assert.equal(b.player.x,5); assert.equal(b.player.y,6); close(b.player.facing,-Math.PI/2);
+});
+test('movement prevents selecting defense or skills; resetting restores stationary selection', () => {
+  const b=createBattle(); movePlayer(b,{x:6,y:6});
+  for(const action of ['defend','crescent','thrust','heal'] as const) assert.ok(selectAction(b,action)?.includes('移动后'));
+  finishMove(b); lockFacing(b); assert.equal(b.playerPlan.action,'attack');
+  for(const action of ['defend','crescent','thrust','heal'] as const) assert.ok(selectAction(b,action)?.includes('移动后'));
+  undoMove(b); assert.equal(selectAction(b,'crescent'),null); assert.equal(commitRound(b).ok,true);
+});
+test('tampered moved skills are rejected for player and enemies without mutation', () => {
+  const b=createBattle(); prepare(b,'attack',{x:6,y:6},0); b.playerPlan.action='heal';
+  assert.equal(commitRound(b).ok,false); assert.equal(b.player.x,5);
+  b.playerPlan.action='attack'; b.enemyPlans.ronin1.action='crescent';
+  assert.equal(commitRound(b).ok,false); assert.equal(b.phase,'planning');
+});
 test('final positions decide hits for entering and leaving opponents', () => {
-  const b = createBattle(); isolate(b); Object.assign(b.enemies[0], { x: 5, y: 3.5, move: 3 }); enemyPlan(b, { x: 5, y: 5 }, 'defend'); prepare(b, 'crescent');
+  const b = createBattle(); isolate(b); Object.assign(b.enemies[0], { x: 5, y: 3.5, move: 3 }); enemyPlan(b, { x: 5, y: 5 }, 'attack'); prepare(b, 'crescent');
   assert.equal(resolve(b)[0].hits.length, 1);
-  const c = createBattle(); isolate(c); Object.assign(c.enemies[0], { x: 5, y: 5 }); enemyPlan(c, { x: 5, y: 3 }, 'defend'); prepare(c, 'crescent'); assert.equal(resolve(c)[0].missed, true);
+  const c = createBattle(); isolate(c); Object.assign(c.enemies[0], { x: 5, y: 5 }); enemyPlan(c, { x: 5, y: 3 }, 'attack'); prepare(c, 'crescent'); assert.equal(resolve(c)[0].missed, true);
 });
 test('defense and healing activate before simultaneous damage; energy is capped', () => {
   const b = createBattle(); isolate(b); Object.assign(b.enemies[0], { x: 5, y: 5 }); enemyPlan(b, { x: 5, y: 5 }, 'attack'); b.player.energy = 7; prepare(b, 'defend'); resolve(b);
@@ -92,13 +113,13 @@ test('simultaneous lethal attacks both execute and produce draw', () => {
 test('invalid enemy move rejects all movement atomically and insufficient energy rejects actions', () => {
   const b = createBattle(); prepare(b, 'attack', { x: 6, y: 6 }, 0); b.enemyPlans.ronin1.destination = { x: 10, y: 8 };
   assert.equal(commitRound(b).ok, false); assert.equal(b.player.x, 5); assert.equal(b.phase, 'planning');
-  b.player.energy = 1; assert.ok(selectAction(b, 'crescent')?.includes('气力不足'));
+  undoMove(b); b.player.energy = 1; assert.ok(selectAction(b, 'crescent')?.includes('气力不足'));
 });
 test('AI plans are legal, fixed before player input, and stationary enemies retain facing', () => {
   const b = createBattle(); for (let i = 0; i < 30; i++) {
     b.player.x = (i * .73) % 10; b.player.y = (i * .41) % 8;
     const plans = planEnemies(b);
-    for (const e of b.enemies) { const plan = plans[e.id]; assert.ok(inside(plan.destination)); assert.ok(distance(e, plan.destination) <= e.move + 1e-8); if (distance(e, plan.destination) < 1e-8) close(plan.facing, e.facing); }
+    for (const e of b.enemies) { const plan = plans[e.id]; assert.ok(inside(plan.destination)); assert.ok(distance(e, plan.destination) <= e.move + 1e-8); if (distance(e, plan.destination) < 1e-8) close(plan.facing, e.facing); else assert.equal(plan.action, 'attack'); }
   }
   const plans = JSON.stringify(b.enemyPlans); movePlayer(b, clampDestination(b.player, { x: 7, y: 6 })); assert.equal(JSON.stringify(b.enemyPlans), plans);
 });

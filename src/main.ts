@@ -1,6 +1,6 @@
 import Phaser from 'phaser';
 import './style.css';
-import { createBattle, alive, fighters, same, distance, clampDestination, inAttackRange, movePlayer, finishMove, setFacing, lockFacing, editMove, undoMove, commitRound, resolveActions, nextRound, previewPlayer, selectAction as planAction, actionNames, costs, ranges, type Point, type Fighter, type Skill, type Action, type ActionEvent, type MoveEvent } from './rules';
+import { createBattle, alive, fighters, same, distance, clampDestination, inAttackRange, movePlayer, finishMove, setFacing, lockFacing, undoMove, commitRound, resolveActions, nextRound, previewPlayer, selectAction as planAction, actionNames, costs, ranges, type Point, type Skill, type Action, type ActionEvent, type MoveEvent } from './rules';
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector<T>(s)!;
 let battle = createBattle(), epoch = 0, sound = false, dragging = false, reviewing = false;
 let dragOffset: Point = { x: 0, y: 0 };
@@ -18,16 +18,16 @@ function tone(hit = false) {
 function message(text: string) { $('#instruction').textContent = text; }
 function aim(angle: number) {
   if (!setFacing(battle, angle)) return;
-  scene.draw(); $('#stance').textContent = `到达朝向：${bearing(battle.playerPlan.facing)} · 确认后锁定（正北为 0°）`;
+  scene.draw(); $('#stance').textContent = `到达朝向：${bearing(battle.playerPlan.facing)} · 选定方向即出刀（正北为 0°）`;
   const slider = document.querySelector<HTMLInputElement>('#facing-angle'); if (slider) slider.value = String((angle * 180 / Math.PI + 90 + 360) % 360);
 }
 function refresh() {
   if (!scene?.ready) return;
   scene.draw();
   const p = battle.player, planning = battle.phase === 'planning', step = battle.planningStep, mode = battle.playerPlan.action;
-  const canAct = planning && step === 'action';
+  const canAct = planning && !battle.moved && step !== 'facing' && !dragging && !reviewing;
   $('#round').textContent = `第 ${battle.round} 回合`;
-  $('#turn-label').textContent = planning ? ({ move: '准备 · 移动', facing: '准备 · 转向', action: '准备 · 出招' }[step]) : battle.phase === 'moving' ? '同时移动' : battle.phase === 'resolving' ? '招式判定' : battle.phase === 'won' ? '试合胜利' : battle.phase === 'draw' ? '双方倒下' : '试合落败';
+  $('#turn-label').textContent = planning ? ({ move: '准备 · 移动', facing: '选方向 · 普攻', action: '准备 · 出招' }[step]) : battle.phase === 'moving' ? '同时移动' : battle.phase === 'resolving' ? '招式判定' : battle.phase === 'won' ? '试合胜利' : battle.phase === 'draw' ? '双方倒下' : '试合落败';
   $('#turn-label').classList.toggle('enemy-turn', !planning);
   document.querySelectorAll<HTMLElement>('[data-stage]').forEach(el => el.classList.toggle('active', el.dataset.stage === battle.phase));
   $('#enemy-count').textContent = String(alive(battle).length);
@@ -36,7 +36,7 @@ function refresh() {
   $('#hp-text').textContent = `${p.hp} / ${p.maxHp}`; $('#hp-fill').style.width = `${p.hp / p.maxHp * 100}%`; $('#hp-fill').classList.toggle('low', p.hp < 30);
   $('#energy-text').textContent = `${p.energy} / 8`;
   $('#energy-dots').innerHTML = Array.from({ length: 8 }, (_, i) => `<span class="${i < p.energy ? 'filled' : ''}"></span>`).join('');
-  $('#stance').textContent = `到达朝向：${bearing(battle.playerPlan.facing)} · ${planning && step === 'move' ? '移动后可转向' : step === 'facing' && planning ? '等待确认' : '已锁定'}（正北为 0°）`;
+  $('#stance').textContent = `到达朝向：${bearing(battle.playerPlan.facing)} · ${planning && step === 'move' ? '移动后可转向' : step === 'facing' && planning ? '选方向即普攻' : '已锁定'}（正北为 0°）`;
   $('#undo').toggleAttribute('disabled', !planning);
   for (const action of ['attack', 'defend'] as const) { $(`#${action}`).toggleAttribute('disabled', !canAct); $(`#${action}`).classList.toggle('selected', mode === action); $(`#${action}`).setAttribute('aria-pressed', String(mode === action)); }
   document.querySelectorAll<HTMLButtonElement>('[data-skill]').forEach(btn => { const skill = btn.dataset.skill as Skill; btn.disabled = !canAct || p.energy < costs[skill]; btn.classList.toggle('selected', mode === skill); btn.setAttribute('aria-pressed', String(mode === skill)); });
@@ -46,32 +46,28 @@ function refresh() {
   $('#review-round').toggleAttribute('disabled', !lastEvents.length || !planning);
   $('#review-round').textContent = reviewing ? '返回本轮规划' : '查看上轮范围';
   if (reviewing) message('上轮复盘：蓝线表示走位，金色是你的攻击范围，红色是敌人的攻击范围。');
-  else if (planning) message(step === 'move' ? '按住剑客拖动，松开确定落点；也可点击落点或选择原地行动。' : step === 'facing' ? '移动鼠标调整朝向，点击战场或“锁定朝向”；触屏可拖动方向。' : mode ? `朝向已锁定，已选${actionNames[mode]}。确认范围后提交计划。` : '朝向已锁定。选择招式，或返回修改移动。');
+  else if (planning) message(step === 'facing' ? '移动鼠标或拖动设置攻击方向，选定方向即普通攻击；Esc 返回原地。' : '拖动落点后选方向即普攻；点击防御或技能，原地立即行动。');
   else message(stageMessage || '试合结束，可查看战场或重新挑战。');
   const hint = $('#action-hint'); hint.replaceChildren();
-  const button = (id: string, text: string, fn: () => void, primary = false) => { const btn = document.createElement('button'); btn.id = id; btn.className = primary ? 'primary confirm-action' : 'secondary-action'; btn.textContent = text; btn.disabled = !planning || reviewing; btn.onclick = fn; hint.append(btn); return btn; };
-  if (step === 'move') button('finish-move', battle.moved ? '确认落点 · 设置朝向' : '原地行动 · 保持朝向', () => { finishMove(battle); refresh(); }, true);
-  if (step === 'facing') {
-    const label = document.createElement('label'); label.className = 'angle-control'; label.textContent = '到达朝向（0° 为北）';
-    const slider = document.createElement('input'); slider.id = 'facing-angle'; slider.type = 'range'; slider.min = '0'; slider.max = '359'; slider.step = '1'; slider.value = String((battle.playerPlan.facing * 180 / Math.PI + 90 + 360) % 360); slider.disabled = !planning || reviewing;
-    slider.setAttribute('aria-label', '到达朝向角度'); slider.oninput = () => aim(Number(slider.value) * Math.PI / 180 - Math.PI / 2); label.append(slider); hint.append(label);
-    button('lock-facing', '锁定朝向 · 选择招式', () => { lockFacing(battle); refresh(); }, true);
+  if (step === 'facing' && planning) {
+    const label = document.createElement('label'); label.className = 'angle-control'; label.textContent = '选择攻击方向 · 松开滑条即出刀';
+    const slider = document.createElement('input'); slider.id = 'facing-angle'; slider.type = 'range'; slider.min = '0'; slider.max = '359'; slider.step = '1'; slider.value = String((battle.playerPlan.facing * 180 / Math.PI + 90 + 360) % 360); slider.disabled = reviewing;
+    slider.setAttribute('aria-label', '攻击方向角度'); slider.oninput = () => aim(Number(slider.value) * Math.PI / 180 - Math.PI / 2); slider.onchange = () => finishAttack(); label.append(slider); hint.append(label);
   }
-  if (step === 'action') { const btn = button('commit-round', planning ? '提交计划 · 结算回合' : '回合结算中', () => void perform(), true); btn.disabled ||= !mode; }
-  if (step !== 'move') button('edit-move', '返回修改移动', () => { editMove(battle); refresh(); });
   const plan = document.createElement('p'); plan.className = 'plan-copy'; plan.textContent = `${battle.moved ? `移动 ${distance(p, battle.playerPlan.destination).toFixed(2)} / ${p.move}` : '原地'} · 朝向 ${bearing(battle.playerPlan.facing)} · ${mode ? actionNames[mode] : '尚未选招'}`; hint.append(plan);
   const note = document.createElement('p'); note.className = 'plan-note'; note.textContent = '敌人已暗中定招。按最终位置判定，范围内敌人全部命中；落空也消耗气力。'; hint.append(note);
 }
-function selectAction(kind: Action) { if (reviewing) return; const error = planAction(battle, kind); if (error) message(error); else refresh(); }
+function selectAction(kind: Action) { if (reviewing || dragging) return; const error = planAction(battle, kind); if (error) message(error); else void perform(); }
+function finishAttack() { if (reviewing || !lockFacing(battle)) return; void perform(); }
 async function perform() {
   if (reviewing) return;
   const outcome = commitRound(battle); if (!outcome.ok) { message(outcome.message!); return; }
   const current = ++epoch; lastMoves = outcome.moves;
   stageMessage = '计划已锁定。所有人同时移动，允许交叉与重叠。'; refresh();
   outcome.moves.forEach(m => scene.animateMove(m.id, m.from, m.to)); tone();
-  await delay(550); if (current !== epoch) return;
+  await delay(320); if (current !== epoch) return;
   stageMessage = '落点与朝向已确定。亮出双方攻击范围…'; refresh(); scene.showPlannedRanges();
-  await delay(550); if (current !== epoch) return;
+  await delay(180); if (current !== epoch) return;
   lastEvents = resolveActions(battle); stageMessage = '所有招式同时判定。范围内敌人全部命中。'; refresh();
   for (const event of lastEvents) {
     if (event.action === 'heal') scene.popup(event.at, `调息 +${event.heal}`, '#80d6bf', event.id);
@@ -84,7 +80,7 @@ async function perform() {
   const player = lastEvents.find(e => e.id === 'player')!, hits = lastEvents.reduce((n, e) => n + e.hits.length, 0);
   lastSummary = `第 ${battle.round} 回合：你的${actionNames[player.action]}${player.missed ? '落空' : player.hits.length ? `命中 ${player.hits.length} 人` : player.action === 'heal' ? `恢复 ${player.heal} 体力` : '生效'}${player.energyCost ? `，消耗 ${player.energyCost} 气力` : ''}。全场 ${hits} 次命中。行动后回气 +1，受击额外回气。`;
   tone(hits > 0); if (hits) scene.cameras.main.shake(100, .002);
-  await delay(1100); if (current !== epoch) return;
+  await delay(650); if (current !== epoch) return;
   stageMessage = ''; nextRound(battle); refresh(); showResult();
 }
 function showResult() {
@@ -126,8 +122,8 @@ class Dojo extends Phaser.Scene {
     });
     canvas.addEventListener('pointerup', e => {
       if (!e.isPrimary || battle.phase !== 'planning' || reviewing) return;
-      if (dragging) { dragging = false; const p = world(e); movePlayer(battle, clampDestination(battle.player, { x: p.x - dragOffset.x, y: p.y - dragOffset.y })); finishMove(battle); tone(); refresh(); }
-      else if (battle.planningStep === 'facing') { pointFacing(world(e)); lockFacing(battle); refresh(); }
+      if (dragging) { dragging = false; const p = world(e); movePlayer(battle, clampDestination(battle.player, { x: p.x - dragOffset.x, y: p.y - dragOffset.y })); finishMove(battle); tone(); if (!battle.moved) void perform(); else refresh(); }
+      else if (battle.planningStep === 'facing') { pointFacing(world(e)); finishAttack(); }
       if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
     });
     const cancelDrag = () => { if (dragging) { dragging = false; undoMove(battle); refresh(); } };
@@ -209,12 +205,12 @@ class Dojo extends Phaser.Scene {
     }
   }
   showPlannedRanges() {
-    for (const f of fighters(battle)) { const action = (f.id === 'player' ? battle.playerPlan : battle.enemyPlans[f.id]).action!; const g = this.add.graphics().setDepth(2).setMask(this.floorMask); this.range(g, f, action, f.id === 'player' ? 0xefc96f : 0xda7965, .2); this.fadeEffect(g, 650); }
+    for (const f of fighters(battle)) { const action = (f.id === 'player' ? battle.playerPlan : battle.enemyPlans[f.id]).action!; const g = this.add.graphics().setDepth(2).setMask(this.floorMask); this.range(g, f, action, f.id === 'player' ? 0xefc96f : 0xda7965, .2); this.fadeEffect(g, 300); }
   }
-  animateMove(id: string, from: Point, to: Point) { const unit = this.units.get(id)!; this.tweens.killTweensOf(unit); const a = center(from), c = center(to); unit.setPosition(a.x, a.y); this.tweens.add({ targets: unit, x: c.x, y: c.y, duration: 400, ease: 'Sine.easeInOut' }); }
+  animateMove(id: string, from: Point, to: Point) { const unit = this.units.get(id)!; this.tweens.killTweensOf(unit); const a = center(from), c = center(to); unit.setPosition(a.x, a.y); this.tweens.add({ targets: unit, x: c.x, y: c.y, duration: 280, ease: 'Sine.easeInOut' }); }
   clearEffects() { this.effects.forEach(e => e.destroy()); this.effects.clear(); }
   fadeEffect(object: Phaser.GameObjects.Text | Phaser.GameObjects.Graphics, duration: number, y?: number) { this.effects.add(object); this.tweens.add({ targets: object, alpha: 0, ...(y !== undefined ? { y } : {}), duration, onComplete: () => { object.destroy(); this.effects.delete(object); } }); }
-  popup(p: Point, value: string, color: string, id: string, offset = 0) { const c = center(p), index = [battle.player, ...battle.enemies].findIndex(f => f.id === id); const text = this.add.text(c.x, c.y - 30 - index * 17 + offset, value, { fontSize: '18px', fontStyle: 'bold', color, stroke: '#212b2c', strokeThickness: 4 }).setOrigin(.5).setDepth(100); this.fadeEffect(text, 950, text.y - 35); }
+  popup(p: Point, value: string, color: string, id: string, offset = 0) { const c = center(p), index = [battle.player, ...battle.enemies].findIndex(f => f.id === id); const text = this.add.text(c.x, c.y - 30 - index * 17 + offset, value, { fontSize: '18px', fontStyle: 'bold', color, stroke: '#212b2c', strokeThickness: 4 }).setOrigin(.5).setDepth(100); this.fadeEffect(text, 650, text.y - 35); }
   strike(event: ActionEvent) {
     const g = this.add.graphics().setDepth(90).setMask(this.floorMask), actor = { ...event.at, facing: event.facing }, c = center(actor), color = event.id === 'player' ? 0xffebbd : 0xff9d82;
     this.range(g, actor, event.action, color, .12); g.lineStyle(4, color, .95);
@@ -236,7 +232,7 @@ window.addEventListener('keydown', event => {
   if ($<HTMLDialogElement>('#help').open || $<HTMLDialogElement>('#result').open || battle.phase !== 'planning' || reviewing || (event.target instanceof HTMLElement && ['BUTTON', 'INPUT'].includes(event.target.tagName))) return;
   const arrows: Record<string, Point> = { ArrowUp: { x: 0, y: -.25 }, ArrowRight: { x: .25, y: 0 }, ArrowDown: { x: 0, y: .25 }, ArrowLeft: { x: -.25, y: 0 } };
   if (arrows[event.key]) { event.preventDefault(); const v = arrows[event.key]; if (battle.planningStep === 'move') { const p = battle.playerPlan.destination; movePlayer(battle, clampDestination(battle.player, { x: p.x + v.x, y: p.y + v.y })); refresh(); } else if (battle.planningStep === 'facing') aim(battle.playerPlan.facing + (event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -.1 : .1)); }
-  if (event.key === 'Enter') { event.preventDefault(); if (battle.planningStep === 'move') finishMove(battle); else if (battle.planningStep === 'facing') lockFacing(battle); refresh(); }
+  if (event.key === 'Enter') { event.preventDefault(); if (battle.planningStep === 'move') { finishMove(battle); if (!battle.moved) void perform(); else refresh(); } else if (battle.planningStep === 'facing') finishAttack(); }
   if (event.key === 'Escape') { undoMove(battle); refresh(); }
 });
 Object.defineProperty(window, '__dojo', { get: () => JSON.parse(JSON.stringify({ ...battle, preview: previewPlayer(battle), reviewing, lastMoves, lastEvents })) });

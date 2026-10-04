@@ -49,7 +49,7 @@ export function movePlayer(b: Battle, p: Point) {
 }
 export function finishMove(b: Battle) {
   if (b.phase !== 'planning' || b.planningStep !== 'move') return false;
-  b.planningStep = b.moved ? 'facing' : 'action'; return true;
+  b.playerPlan.action = 'attack'; b.planningStep = b.moved ? 'facing' : 'action'; return true;
 }
 export function setFacing(b: Battle, angle: number) {
   if (b.phase !== 'planning' || b.planningStep !== 'facing' || !Number.isFinite(angle)) return false;
@@ -57,7 +57,7 @@ export function setFacing(b: Battle, angle: number) {
 }
 export function lockFacing(b: Battle) {
   if (b.phase !== 'planning' || b.planningStep !== 'facing') return false;
-  b.planningStep = 'action'; return true;
+  b.playerPlan.action = 'attack'; b.planningStep = 'action'; return true;
 }
 export function editMove(b: Battle) {
   if (b.phase !== 'planning') return false;
@@ -69,9 +69,9 @@ export function undoMove(b: Battle) {
 }
 export function selectAction(b: Battle, action: Action): string | null {
   if (b.phase !== 'planning') return '正在结算，请稍候。';
-  if (b.planningStep !== 'action') return '请先确认落点和朝向，或选择原地行动。';
+  if (b.moved || b.planningStep === 'facing') return '移动后只能普通攻击；按 Esc 或重置计划返回原地。';
   if (action in costs && b.player.energy < costs[action as Skill]) return '气力不足，可以防御蓄气。';
-  b.playerPlan.action = action; return null;
+  b.playerPlan.action = action; b.planningStep = 'action'; return null;
 }
 export function planEnemies(b: Battle): Record<string, Plan> {
   const plans: Record<string, Plan> = {};
@@ -80,12 +80,15 @@ export function planEnemies(b: Battle): Record<string, Plan> {
     let action: Action = preferred in costs && e.energy < costs[preferred as Skill] ? 'attack' : preferred;
     if (e.hp <= 18 && e.energy >= 3 && b.round % 2 === 0) action = 'heal';
     else if (e.energy < 2 && b.round % 3 === 0) action = 'defend';
-    const reach = action === 'thrust' ? 2.2 : 1;
+    // Specials and defense are stationary for both sides. Approach using ordinary attacks.
+    if (action !== 'attack' && (action === 'heal' || action === 'defend' || inAttackRange(e, b.player, action))) {
+      plans[e.id] = { destination: point(e), facing: e.facing, action }; continue;
+    }
+    action = 'attack';
     const d = distance(e, b.player), heading = faceToward(e, b.player);
-    const travel = Math.min(e.move, Math.max(0, d - reach));
-    // If already close but facing away, a short reposition enables a legal turn.
+    const travel = Math.min(e.move, Math.max(0, d - 1));
     let destination = travel > EPS ? clampDestination(e, { x: e.x + Math.cos(heading) * travel, y: e.y + Math.sin(heading) * travel }) : point(e);
-    if (!inAttackRange(e, b.player, action) && same(destination, e) && !['heal', 'defend'].includes(action)) {
+    if (!inAttackRange(e, b.player, action) && same(destination, e)) {
       destination = clampDestination(e, { x: e.x + Math.cos(heading) * .25, y: e.y + Math.sin(heading) * .25 });
     }
     plans[e.id] = { destination, facing: same(e, destination) ? e.facing : faceToward(destination, b.player), action };
@@ -98,7 +101,7 @@ export function createBattle(): Battle {
     { id: 'ronin1', name: '浪人·赤', x: 3, y: 2, hp: 52, maxHp: 52, energy: 3, facing: Math.PI / 2, defending: false, attack: 12, move: 2 },
     { id: 'ronin2', name: '浪人·玄', x: 7, y: 2, hp: 48, maxHp: 48, energy: 3, facing: Math.PI / 2, defending: false, attack: 10, move: 3 },
     { id: 'ronin3', name: '浪人·灰', x: 5, y: 1, hp: 44, maxHp: 44, energy: 3, facing: Math.PI / 2, defending: false, attack: 10, move: 2 },
-  ], round: 1, moved: false, planningStep: 'move', phase: 'planning', playerPlan: { destination: point(player), facing: player.facing, action: null }, enemyPlans: {}, log: ['浪人已暗中定招。拖动走位，确认朝向，再选择招式。'] };
+  ], round: 1, moved: false, planningStep: 'move', phase: 'planning', playerPlan: { destination: point(player), facing: player.facing, action: null }, enemyPlans: {}, log: ['浪人已暗中定招。拖动转向即普攻；点击防御或技能，原地立即行动。'] };
   b.enemyPlans = planEnemies(b); return b;
 }
 export function commitRound(b: Battle): { ok: boolean; message?: string; moves: MoveEvent[] } {
@@ -111,6 +114,7 @@ export function commitRound(b: Battle): { ok: boolean; message?: string; moves: 
   for (const f of actors) {
     const plan = plans[f.id];
     if (!plan || !inside(plan.destination) || distance(f, plan.destination) > f.move + EPS || !Number.isFinite(plan.facing)) return fail('移动计划超出范围。');
+    if (plan.action !== 'attack' && !same(f, plan.destination)) return fail('防御和技能必须原地施展，移动后只能普通攻击。');
     if (same(f, plan.destination) && Math.abs(Math.atan2(Math.sin(plan.facing - f.facing), Math.cos(plan.facing - f.facing))) > EPS) return fail('原地出招不能改变朝向。');
     if (plan.action && plan.action in costs && f.energy < costs[plan.action as Skill]) return fail('气力不足。');
   }
