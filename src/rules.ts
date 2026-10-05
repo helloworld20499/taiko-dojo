@@ -1,12 +1,19 @@
 // World coordinates use one unit = 60 rendered pixels; positions are continuous.
 export const COLS = 11, ROWS = 9;
 export type Direction = number; // radians, 0 = east, positive = clockwise
+export type EnemyHabit = 'pursuer' | 'sentinel';
+export type BattleMode = 'practice' | 'challenge';
+export type BattleOptions = { mode?: BattleMode; habit?: EnemyHabit };
+export const habitInfo: Record<EnemyHabit, { name: string; description: string }> = {
+  pursuer: { name: '追击型', description: '主动接近，贴身进攻；可诱导他走进技能范围。' },
+  sentinel: { name: '守势型', description: '远处守候，进入距离后防御或反击；试着引诱出招再绕侧。' },
+};
 export type Skill = 'crescent' | 'thrust' | 'heal';
 export type Action = 'attack' | 'defend' | Skill;
 export type Point = { x: number; y: number };
-export type Fighter = Point & { id: string; name: string; hp: number; maxHp: number; energy: number; facing: Direction; defending: boolean; attack: number; move: number };
+export type Fighter = Point & { habit?: EnemyHabit; id: string; name: string; hp: number; maxHp: number; energy: number; facing: Direction; defending: boolean; attack: number; move: number };
 export type Plan = { destination: Point; facing: Direction; action: Action | null };
-export type Battle = { player: Fighter; enemies: Fighter[]; round: number; moved: boolean; planningStep: 'move' | 'facing' | 'action'; phase: 'planning' | 'moving' | 'resolving' | 'won' | 'lost' | 'draw'; playerPlan: Plan; enemyPlans: Record<string, Plan>; log: string[] };
+export type Battle = { mode: BattleMode; practiceHabit: EnemyHabit; player: Fighter; enemies: Fighter[]; round: number; moved: boolean; planningStep: 'move' | 'facing' | 'action'; phase: 'planning' | 'moving' | 'resolving' | 'won' | 'lost' | 'draw'; playerPlan: Plan; enemyPlans: Record<string, Plan>; log: string[] };
 export type MoveEvent = { id: string; from: Point; to: Point; facing: number };
 export type ActionEvent = { id: string; action: Action; at: Point; facing: Direction; hits: { id: string; amount: number }[]; heal: number; energyCost: number; missed: boolean };
 export const costs: Record<Skill, number> = { crescent: 3, thrust: 2, heal: 3 };
@@ -76,7 +83,12 @@ export function selectAction(b: Battle, action: Action): string | null {
 export function planEnemies(b: Battle): Record<string, Plan> {
   const plans: Record<string, Plan> = {};
   for (const e of alive(b)) {
-    const preferred: Action = e.id === 'ronin1' ? 'crescent' : e.id === 'ronin2' ? 'thrust' : 'attack';
+    const guarding = e.habit === 'sentinel';
+    const d = distance(e, b.player);
+    if (guarding && (d > 2.6 || (inAttackRange(e, b.player, 'attack') && b.round % 3 === 1))) {
+      plans[e.id] = { destination: point(e), facing: e.facing, action: 'defend' }; continue;
+    }
+    const preferred: Action = guarding ? 'thrust' : e.id === 'ronin1' ? 'crescent' : e.id === 'ronin2' ? 'thrust' : 'attack';
     let action: Action = preferred in costs && e.energy < costs[preferred as Skill] ? 'attack' : preferred;
     if (e.hp <= 18 && e.energy >= 3 && b.round % 2 === 0) action = 'heal';
     else if (e.energy < 2 && b.round % 3 === 0) action = 'defend';
@@ -85,7 +97,7 @@ export function planEnemies(b: Battle): Record<string, Plan> {
       plans[e.id] = { destination: point(e), facing: e.facing, action }; continue;
     }
     action = 'attack';
-    const d = distance(e, b.player), heading = faceToward(e, b.player);
+    const heading = faceToward(e, b.player);
     const travel = Math.min(e.move, Math.max(0, d - 1));
     let destination = travel > EPS ? clampDestination(e, { x: e.x + Math.cos(heading) * travel, y: e.y + Math.sin(heading) * travel }) : point(e);
     if (!inAttackRange(e, b.player, action) && same(destination, e)) {
@@ -95,13 +107,15 @@ export function planEnemies(b: Battle): Record<string, Plan> {
   }
   return plans;
 }
-export function createBattle(): Battle {
+export function createBattle(options: BattleOptions = {}): Battle {
+  const mode = options.mode ?? 'challenge', practiceHabit = options.habit ?? 'pursuer';
   const player: Fighter = { id: 'player', name: '剑客', x: 5, y: 6, hp: 100, maxHp: 100, energy: 3, facing: -Math.PI / 2, defending: false, attack: 22, move: 3 };
-  const b: Battle = { player, enemies: [
-    { id: 'ronin1', name: '浪人·赤', x: 3, y: 2, hp: 52, maxHp: 52, energy: 3, facing: Math.PI / 2, defending: false, attack: 12, move: 2 },
-    { id: 'ronin2', name: '浪人·玄', x: 7, y: 2, hp: 48, maxHp: 48, energy: 3, facing: Math.PI / 2, defending: false, attack: 10, move: 3 },
-    { id: 'ronin3', name: '浪人·灰', x: 5, y: 1, hp: 44, maxHp: 44, energy: 3, facing: Math.PI / 2, defending: false, attack: 10, move: 2 },
+  const b: Battle = { mode, practiceHabit, player, enemies: [
+    { habit: 'pursuer', id: 'ronin1', name: '浪人·赤', x: 3, y: 2, hp: 52, maxHp: 52, energy: 3, facing: Math.PI / 2, defending: false, attack: 12, move: 2 },
+    { habit: 'pursuer', id: 'ronin2', name: '浪人·玄', x: 7, y: 2, hp: 48, maxHp: 48, energy: 3, facing: Math.PI / 2, defending: false, attack: 10, move: 3 },
+    { habit: 'sentinel', id: 'ronin3', name: '浪人·灰', x: 5, y: 1, hp: 44, maxHp: 44, energy: 3, facing: Math.PI / 2, defending: false, attack: 10, move: 2 },
   ], round: 1, moved: false, planningStep: 'move', phase: 'planning', playerPlan: { destination: point(player), facing: player.facing, action: null }, enemyPlans: {}, log: ['浪人已暗中定招。拖动转向即普攻；点击防御或技能，原地立即行动。'] };
+  if (mode === 'practice') b.enemies = [{ ...b.enemies[0], x: 5, y: 2, hp: 72, maxHp: 72, move: 2.5, habit: practiceHabit, name: `教习·${practiceHabit === 'pursuer' ? '追击' : '守势'}` }];
   b.enemyPlans = planEnemies(b); return b;
 }
 export function commitRound(b: Battle): { ok: boolean; message?: string; moves: MoveEvent[] } {

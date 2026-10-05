@@ -1,8 +1,10 @@
 import Phaser from 'phaser';
 import './style.css';
-import { createBattle, alive, fighters, same, distance, clampDestination, inAttackRange, movePlayer, finishMove, setFacing, lockFacing, undoMove, commitRound, resolveActions, nextRound, previewPlayer, selectAction as planAction, actionNames, costs, ranges, type Point, type Skill, type Action, type ActionEvent, type MoveEvent } from './rules';
+import { createBattle, alive, fighters, same, distance, clampDestination, inAttackRange, movePlayer, finishMove, setFacing, lockFacing, undoMove, commitRound, resolveActions, nextRound, previewPlayer, selectAction as planAction, actionNames, costs, ranges, habitInfo, type EnemyHabit, type BattleMode, type Point, type Skill, type Action, type ActionEvent, type MoveEvent } from './rules';
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector<T>(s)!;
-let battle = createBattle(), epoch = 0, sound = false, dragging = false, reviewing = false;
+let battle = createBattle({ mode: 'practice' }), epoch = 0, sound = false, dragging = false, reviewing = false;
+let rangePreview: Action | null = null;
+let pressedActionPointer: number | null = null;
 let dragOffset: Point = { x: 0, y: 0 };
 let audioContext: AudioContext | undefined, scene: Dojo;
 let lastEvents: ActionEvent[] = [], lastMoves: MoveEvent[] = [];
@@ -30,22 +32,27 @@ function refresh() {
   $('#turn-label').textContent = planning ? ({ move: '准备 · 移动', facing: '选方向 · 普攻', action: '准备 · 出招' }[step]) : battle.phase === 'moving' ? '同时移动' : battle.phase === 'resolving' ? '招式判定' : battle.phase === 'won' ? '试合胜利' : battle.phase === 'draw' ? '双方倒下' : '试合落败';
   $('#turn-label').classList.toggle('enemy-turn', !planning);
   document.querySelectorAll<HTMLElement>('[data-stage]').forEach(el => el.classList.toggle('active', el.dataset.stage === battle.phase));
+  $('#battle-title').textContent = battle.mode === 'practice' ? '一对一练习' : '以一敌三';
+  $('#habit-control').hidden = battle.mode !== 'practice';
+  $('#habit-description').textContent = battle.mode === 'practice' ? habitInfo[battle.practiceHabit].description : '赤、玄主动追击，灰偏向守势。切换模式会重新开始。';
+  $('#arena-goal').textContent = battle.mode === 'practice' ? '击败练习对手' : '击败所有浪人';
   $('#enemy-count').textContent = String(alive(battle).length);
   $('#player-movement').textContent = `刀剑 · 移动距离 ${p.move}`;
-  $('#movement-values').textContent = `移动距离：你 ${p.move} · 赤 2 · 玄 3 · 灰 2 ｜ 自由落点 · 允许重叠`;
+  $('#movement-values').textContent = `移动距离：你 ${p.move} · ${battle.enemies.map(e => `${e.name} ${e.move}`).join(' · ')} ｜ 自由落点 · 允许重叠`;
   $('#hp-text').textContent = `${p.hp} / ${p.maxHp}`; $('#hp-fill').style.width = `${p.hp / p.maxHp * 100}%`; $('#hp-fill').classList.toggle('low', p.hp < 30);
   $('#energy-text').textContent = `${p.energy} / 8`;
   $('#energy-dots').innerHTML = Array.from({ length: 8 }, (_, i) => `<span class="${i < p.energy ? 'filled' : ''}"></span>`).join('');
   $('#stance').textContent = `到达朝向：${bearing(battle.playerPlan.facing)} · ${planning && step === 'move' ? '移动后可转向' : step === 'facing' && planning ? '选方向即普攻' : '已锁定'}（正北为 0°）`;
   $('#undo').toggleAttribute('disabled', !planning);
   for (const action of ['attack', 'defend'] as const) { $(`#${action}`).toggleAttribute('disabled', !canAct); $(`#${action}`).classList.toggle('selected', mode === action); $(`#${action}`).setAttribute('aria-pressed', String(mode === action)); }
-  document.querySelectorAll<HTMLButtonElement>('[data-skill]').forEach(btn => { const skill = btn.dataset.skill as Skill; btn.disabled = !canAct || p.energy < costs[skill]; btn.classList.toggle('selected', mode === skill); btn.setAttribute('aria-pressed', String(mode === skill)); });
+  document.querySelectorAll<HTMLButtonElement>('[data-skill], [data-quick-skill]').forEach(btn => { const skill = (btn.dataset.skill ?? btn.dataset.quickSkill) as Skill; btn.disabled = !canAct || p.energy < costs[skill]; btn.classList.toggle('selected', mode === skill); btn.setAttribute('aria-pressed', String(mode === skill)); });
   $('#log-round').textContent = `回合 ${battle.round}`;
   $('#battle-log').innerHTML = battle.log.slice(0, 12).map((line, i) => `<li class="${i === 0 ? 'latest' : ''}">${line}</li>`).join('');
   $('#round-summary').textContent = lastSummary;
   $('#review-round').toggleAttribute('disabled', !lastEvents.length || !planning);
   $('#review-round').textContent = reviewing ? '返回本轮规划' : '查看上轮范围';
-  if (reviewing) message('上轮复盘：蓝线表示走位，金色是你的攻击范围，红色是敌人的攻击范围。');
+  if (rangePreview && canAct) message(`${actionNames[rangePreview]}范围预览 · 保持当前朝向。敌人可能移动，以最终位置判定。`);
+  else if (reviewing) message('上轮复盘：蓝线表示走位，金色是你的攻击范围，红色是敌人的攻击范围。');
   else if (planning) message(step === 'facing' ? '移动鼠标或拖动设置攻击方向，选定方向即普通攻击；Esc 返回原地。' : '拖动落点后选方向即普攻；点击防御或技能，原地立即行动。');
   else message(stageMessage || '试合结束，可查看战场或重新挑战。');
   const hint = $('#action-hint'); hint.replaceChildren();
@@ -62,6 +69,7 @@ function finishAttack() { if (reviewing || !lockFacing(battle)) return; void per
 async function perform() {
   if (reviewing) return;
   const outcome = commitRound(battle); if (!outcome.ok) { message(outcome.message!); return; }
+  rangePreview = null; pressedActionPointer = null;
   const current = ++epoch; lastMoves = outcome.moves;
   stageMessage = '计划已锁定。所有人同时移动，允许交叉与重叠。'; refresh();
   outcome.moves.forEach(m => scene.animateMove(m.id, m.from, m.to)); tone();
@@ -87,23 +95,24 @@ function showResult() {
   if (!['won', 'lost', 'draw'].includes(battle.phase)) return;
   $('#result-title').textContent = battle.phase === 'won' ? '剑锋所至，胜负已分。' : battle.phase === 'draw' ? '双刀俱落，试合平局。' : '此番落败，来日再战。';
   $('#result-label').textContent = battle.phase === 'won' ? '试合胜利' : battle.phase === 'draw' ? '试合平局' : '试合落败';
-  $('#result-copy').textContent = `历经 ${battle.round} 回合，${battle.phase === 'won' ? `你以 ${battle.player.hp} 点体力击败了三名浪人。` : battle.phase === 'draw' ? '双方在同一轮倒下。' : '体力耗尽。试着预判走位、绕到敌人侧面。'}`;
+  $('#result-copy').textContent = `历经 ${battle.round} 回合，${battle.phase === 'won' ? `你以 ${battle.player.hp} 点体力击败了${battle.enemies.length === 1 ? '练习对手' : '三名浪人'}。` : battle.phase === 'draw' ? '双方在同一轮倒下。' : '体力耗尽。试着预判走位、绕到敌人侧面。'}`;
   const dialog = $<HTMLDialogElement>('#result'); if (!dialog.open) dialog.showModal();
 }
-function restart() { epoch++; dragging = false; reviewing = false; lastEvents = []; lastMoves = []; scene?.tweens.killAll(); scene?.clearEffects(); battle = createBattle(); stageMessage = ''; lastSummary = '拖动剑客选择落点。蓝色圆圈表示本回合的移动距离。'; $<HTMLDialogElement>('#result').close(); refresh(); }
+function restart() { epoch++; dragging = false; reviewing = false; lastEvents = []; lastMoves = []; scene?.tweens.killAll(); scene?.clearEffects(); rangePreview = null; pressedActionPointer = null; battle = createBattle({ mode: $<HTMLSelectElement>('#battle-mode').value as BattleMode, habit: $<HTMLSelectElement>('#enemy-habit').value as EnemyHabit }); stageMessage = ''; lastSummary = '拖动剑客选择落点。蓝色圆圈表示本回合的移动距离。'; $<HTMLDialogElement>('#result').close(); refresh(); }
 class Dojo extends Phaser.Scene {
   ready = false; floor!: Phaser.GameObjects.Graphics; overlay!: Phaser.GameObjects.Graphics; directions!: Phaser.GameObjects.Graphics; floorMask!: Phaser.Display.Masks.GeometryMask;
   units = new Map<string, Phaser.GameObjects.Container>(); labels: Phaser.GameObjects.Text[] = []; effects = new Set<Phaser.GameObjects.GameObject>(); ghost!: Phaser.GameObjects.Image;
   create() {
     scene = this; this.floor = this.add.graphics(); this.makeTextures(); this.paintRoom(); this.overlay = this.add.graphics().setDepth(1); this.directions = this.add.graphics().setDepth(5);
     const bounds = this.make.graphics({ x: 0, y: 0 }); bounds.fillStyle(0xffffff); bounds.fillRect(LEFT, TOP, 660, 540); this.floorMask = bounds.createGeometryMask(); this.overlay.setMask(this.floorMask);
-    for (const f of [battle.player, ...battle.enemies]) { const sprite = this.add.image(0, -22, f.id === 'player' ? 'swordsman' : 'ronin'), ring = this.add.ellipse(0, 14, 39, 14, 0x182227, .25); this.units.set(f.id, this.add.container(0, 0, [ring, sprite]).setDepth(3)); }
+    for (const f of [battle.player, ...createBattle().enemies]) { const sprite = this.add.image(0, -22, f.id === 'player' ? 'swordsman' : 'ronin'), ring = this.add.ellipse(0, 14, 39, 14, 0x182227, .25); this.units.set(f.id, this.add.container(0, 0, [ring, sprite]).setDepth(3)); }
     this.ghost = this.add.image(0, 0, 'swordsman').setAlpha(.5).setDepth(4).setVisible(false);
     const canvas = this.game.canvas;
     const world = (event: PointerEvent): Point => { const r = canvas.getBoundingClientRect(); return { x: ((event.clientX - r.left) * 820 / r.width - LEFT) / CELL - .5, y: ((event.clientY - r.top) * 660 / r.height - TOP) / CELL - .5 }; };
     const pointFacing = (p: Point) => { if (distance(p, battle.playerPlan.destination) > .15) aim(Math.atan2(p.y - battle.playerPlan.destination.y, p.x - battle.playerPlan.destination.x)); };
     canvas.addEventListener('pointerdown', e => {
       if (!e.isPrimary || e.button !== 0 || battle.phase !== 'planning' || reviewing) return;
+      rangePreview = null;
       e.preventDefault(); $('#game').focus({ preventScroll: true }); canvas.setPointerCapture(e.pointerId);
       const p = world(e);
       if (battle.planningStep === 'move') {
@@ -156,8 +165,8 @@ class Dojo extends Phaser.Scene {
     this.add.text(410, 636, '自 由 走 位   ·   同 时 出 招', { fontFamily: 'serif', fontSize: '14px', color: '#b3a58a' }).setOrigin(.5);
   }
   range(g: Phaser.GameObjects.Graphics, actor: Point & { facing: number }, action: Action, color: number, alpha = .22) {
-    if (action === 'defend' || action === 'heal') return;
-    const c = center(actor); g.fillStyle(color, alpha); g.lineStyle(1.5, color, .8);
+    const c = center(actor);
+    if (action === 'defend' || action === 'heal') { g.lineStyle(2, 0x80d6bf, .9); g.strokeCircle(c.x, c.y, 25); return; } g.fillStyle(color, alpha); g.lineStyle(1.5, color, .8);
     if (action === 'crescent') { g.fillCircle(c.x, c.y, ranges.crescent.radius * CELL); g.strokeCircle(c.x, c.y, ranges.crescent.radius * CELL); return; }
     const local = (forward: number, side: number) => ({ x: c.x + CELL * (Math.cos(actor.facing) * forward - Math.sin(actor.facing) * side), y: c.y + CELL * (Math.sin(actor.facing) * forward + Math.cos(actor.facing) * side) });
     let points: Point[];
@@ -177,6 +186,7 @@ class Dojo extends Phaser.Scene {
     // All ranges are clipped to the floor. Positions are ground-center coordinates.
     if (planning && !reviewing) {
       if (battle.planningStep === 'move') { g.fillStyle(0x6cb6df, .14); g.fillCircle(origin.x, origin.y, battle.player.move * CELL); g.lineStyle(2, 0x9bd6eb, .8); g.strokeCircle(origin.x, origin.y, battle.player.move * CELL); }
+      if (rangePreview && !battle.moved && !dragging) this.range(g, battle.player, rangePreview, 0xefc96f);
       if (battle.planningStep !== 'move') this.range(g, preview, battle.playerPlan.action ?? 'attack', 0xefc96f);
       if (battle.moved) { g.lineStyle(2, 0x76c7ec, .8); g.lineBetween(origin.x, origin.y, planned.x, planned.y); g.strokeCircle(planned.x, planned.y, 22); this.labels.push(this.add.text(planned.x, planned.y + 40, battle.planningStep === 'facing' ? '设置朝向' : '预定落点', { fontSize: '12px', color: '#173d4a', fontStyle: 'bold' }).setOrigin(.5).setDepth(6)); }
       this.arrow(this.directions, preview, preview.facing, 0xf1cd79);
@@ -186,6 +196,7 @@ class Dojo extends Phaser.Scene {
       for (const move of lastMoves) { const a = center(move.from), c = center(move.to); g.lineStyle(2, move.id === 'player' ? 0x76c7ec : 0xc77c67, .75); g.lineBetween(a.x, a.y, c.x, c.y); }
       for (const event of lastEvents) { this.range(g, { ...event.at, facing: event.facing }, event.action, event.id === 'player' ? 0xefc96f : 0xda7965, .14); this.arrow(g, event.at, event.facing, event.id === 'player' ? 0xefc96f : 0xda7965); }
     }
+    this.units.forEach((unit, id) => { if (![battle.player, ...battle.enemies].some(f => f.id === id)) unit.setVisible(false); });
     for (const f of [battle.player, ...battle.enemies]) {
       const unit = this.units.get(f.id)!, pos = center(f); unit.setVisible(f.hp > 0); unit.setAlpha(1);
       if (!this.tweens.isTweening(unit)) unit.setPosition(pos.x, pos.y);
@@ -200,8 +211,9 @@ class Dojo extends Phaser.Scene {
       g.fillStyle(0x172527, .85); g.fillRoundedRect(pos.x - 20, pos.y + 26 + labelOffset, 40, 5, 2); g.fillStyle(color); g.fillRoundedRect(pos.x - 20, pos.y + 26 + labelOffset, 40 * f.hp / f.maxHp, 5, 2);
       this.labels.push(this.add.text(pos.x, pos.y + 38 + labelOffset, `${f.id === 'player' ? '你' : f.name.split('·')[1]} · ${f.hp}`, { fontSize: '12px', color: '#252d2d', backgroundColor: '#c3ba9499' }).setOrigin(.5).setDepth(8));
     }
-    if (planning && !reviewing && battle.planningStep === 'action' && battle.playerPlan.action) {
-      for (const e of alive(battle)) if (inAttackRange(preview, e, battle.playerPlan.action)) { const c = center(e); g.lineStyle(2, 0xefc96f, .9); g.strokeCircle(c.x, c.y, 26); }
+    const shownAction = rangePreview ?? (battle.planningStep !== 'move' ? battle.playerPlan.action : null);
+    if (planning && !reviewing && shownAction) {
+      for (const e of alive(battle)) if (inAttackRange(preview, e, shownAction)) { const c = center(e); g.lineStyle(2, 0xefc96f, .9); g.strokeCircle(c.x, c.y, 26); }
     }
   }
   showPlannedRanges() {
@@ -221,18 +233,49 @@ class Dojo extends Phaser.Scene {
   }
 }
 new Phaser.Game({ type: Phaser.AUTO, width: 820, height: 660, parent: 'game', backgroundColor: '#2d2925', scene: Dojo, antialias: true, scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH }, input: { keyboard: false } });
-$('#attack').onclick = () => selectAction('attack'); $('#defend').onclick = () => selectAction('defend');
-document.querySelectorAll<HTMLButtonElement>('[data-skill]').forEach(btn => btn.onclick = () => selectAction(btn.dataset.skill as Skill));
-$('#undo').onclick = () => { reviewing = false; dragging = false; undoMove(battle); refresh(); };
-$('#review-round').onclick = () => { reviewing = !reviewing; refresh(); };
+function previewAction(action: Action | null) {
+  if (battle.phase !== 'planning' || battle.moved || dragging || reviewing) return;
+  rangePreview = action; scene.draw();
+  message(action ? `${actionNames[action]}范围预览 · 点击或松开出招，移出取消。敌人可能移动。` : '拖动落点后选方向即普攻；点击防御或技能，原地立即行动。');
+}
+const actionButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#attack, #defend, [data-skill], [data-quick-skill]'));
+for (const btn of actionButtons) {
+  const action = (btn.dataset.skill ?? btn.dataset.quickSkill ?? btn.id) as Action;
+  btn.addEventListener('pointerenter', () => { if (!btn.disabled) previewAction(action); });
+  btn.addEventListener('pointerleave', () => previewAction(null));
+  btn.addEventListener('focus', () => { if (!btn.disabled) previewAction(action); });
+  btn.addEventListener('blur', () => previewAction(null));
+  btn.addEventListener('pointerdown', e => {
+    if (btn.disabled || !e.isPrimary) return;
+    if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+      pressedActionPointer = e.pointerId; btn.setPointerCapture(e.pointerId); previewAction(action);
+    }
+  });
+  btn.addEventListener('pointermove', e => {
+    if (pressedActionPointer !== e.pointerId) return;
+    const r = btn.getBoundingClientRect(), within = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    previewAction(within ? action : null);
+  });
+  btn.addEventListener('pointerup', e => {
+    if (pressedActionPointer !== e.pointerId) return;
+    const r = btn.getBoundingClientRect(), within = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    pressedActionPointer = null; if (btn.hasPointerCapture(e.pointerId)) btn.releasePointerCapture(e.pointerId);
+    if (within) selectAction(action); else previewAction(null);
+  });
+  btn.addEventListener('pointercancel', () => { pressedActionPointer = null; previewAction(null); });
+  btn.addEventListener('click', e => { if ((e as PointerEvent).pointerType === 'touch' || (e as PointerEvent).pointerType === 'pen') return; selectAction(action); });
+}
+$('#battle-mode').onchange = restart; $('#enemy-habit').onchange = restart;
+$('#undo').onclick = () => { reviewing = false; dragging = false; rangePreview = null; undoMove(battle); refresh(); };
+$('#review-round').onclick = () => { rangePreview = null; reviewing = !reviewing; refresh(); };
 $('#restart').onclick = restart; $('#play-again').onclick = restart; $('#view-board').onclick = () => $<HTMLDialogElement>('#result').close();
 $('#help-toggle').onclick = () => $<HTMLDialogElement>('#help').showModal(); document.querySelectorAll<HTMLButtonElement>('.close-dialog,.close-help').forEach(btn => btn.onclick = () => $<HTMLDialogElement>('#help').close());
 $('#sound-toggle').onclick = () => { sound = !sound; $('#sound-toggle').textContent = `音效：${sound ? '开' : '关'}`; $('#sound-toggle').setAttribute('aria-pressed', String(sound)); tone(); };
 window.addEventListener('keydown', event => {
-  if ($<HTMLDialogElement>('#help').open || $<HTMLDialogElement>('#result').open || battle.phase !== 'planning' || reviewing || (event.target instanceof HTMLElement && ['BUTTON', 'INPUT'].includes(event.target.tagName))) return;
+  if ($<HTMLDialogElement>('#help').open || $<HTMLDialogElement>('#result').open || battle.phase !== 'planning' || reviewing || (event.target instanceof HTMLElement && ['BUTTON', 'INPUT', 'SELECT'].includes(event.target.tagName))) return;
   const arrows: Record<string, Point> = { ArrowUp: { x: 0, y: -.25 }, ArrowRight: { x: .25, y: 0 }, ArrowDown: { x: 0, y: .25 }, ArrowLeft: { x: -.25, y: 0 } };
   if (arrows[event.key]) { event.preventDefault(); const v = arrows[event.key]; if (battle.planningStep === 'move') { const p = battle.playerPlan.destination; movePlayer(battle, clampDestination(battle.player, { x: p.x + v.x, y: p.y + v.y })); refresh(); } else if (battle.planningStep === 'facing') aim(battle.playerPlan.facing + (event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -.1 : .1)); }
   if (event.key === 'Enter') { event.preventDefault(); if (battle.planningStep === 'move') { finishMove(battle); if (!battle.moved) void perform(); else refresh(); } else if (battle.planningStep === 'facing') finishAttack(); }
   if (event.key === 'Escape') { undoMove(battle); refresh(); }
 });
-Object.defineProperty(window, '__dojo', { get: () => JSON.parse(JSON.stringify({ ...battle, preview: previewPlayer(battle), reviewing, lastMoves, lastEvents })) });
+Object.defineProperty(window, '__dojo', { get: () => JSON.parse(JSON.stringify({ ...battle, preview: previewPlayer(battle), reviewing, rangePreview, lastMoves, lastEvents })) });

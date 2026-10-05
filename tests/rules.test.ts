@@ -130,10 +130,51 @@ test('repeated commit and resolve cannot spend energy or deal damage twice', () 
 test('a complete encounter remains winnable with valid movement and energy', () => {
   const b = createBattle();
   for (let i = 0; i < 40 && b.phase === 'planning'; i++) {
-    prepare(b, b.player.hp < 40 && b.player.energy >= 3 ? 'heal' : b.player.energy >= 3 ? 'crescent' : 'defend');
+    const nearest = b.enemies.filter(e => e.hp > 0).sort((a,c) => distance(a,b.player)-distance(c,b.player))[0];
+    if (distance(nearest,b.player) > 1.5) prepare(b,'attack',clampDestination(b.player,nearest),Math.atan2(nearest.y-b.player.y,nearest.x-b.player.x));
+    else prepare(b, b.player.hp < 40 && b.player.energy >= 3 ? 'heal' : b.player.energy >= 3 ? 'crescent' : 'defend');
     const movement = commitRound(b); assert.equal(movement.ok, true);
     for (const m of movement.moves) assert.ok(distance(m.from, m.to) <= [b.player, ...b.enemies].find(f => f.id === m.id)!.move + 1e-8);
     resolveActions(b); assert.ok([b.player, ...b.enemies].every(f => f.energy >= 0 && f.energy <= 8)); nextRound(b);
   }
   assert.equal(b.phase, 'won');
+});
+
+
+test('practice creates exactly one opponent with selected habit and challenge retains three', () => {
+  for(const habit of ['pursuer','sentinel'] as const) {
+    const b=createBattle({mode:'practice',habit}); assert.equal(b.enemies.length,1); assert.equal(b.enemies[0].habit,habit); assert.equal(b.enemies[0].hp,72); assert.equal(b.round,1); assert.equal(b.player.energy,3);
+  }
+  assert.equal(createBattle({mode:'challenge'}).enemies.length,3);
+});
+test('pursuer approaches while sentinel waits at the same distance', () => {
+  const chase=createBattle({mode:'practice',habit:'pursuer'}),guard=createBattle({mode:'practice',habit:'sentinel'});
+  assert.ok(distance(chase.enemyPlans.ronin1.destination,chase.player)<distance(chase.enemies[0],chase.player));
+  assert.equal(chase.enemyPlans.ronin1.action,'attack'); assert.deepEqual(guard.enemyPlans.ronin1.destination,{x:5,y:2}); assert.equal(guard.enemyPlans.ronin1.action,'defend');
+});
+test('sentinel defends close on first beat and counters on next beat', () => {
+  const b=createBattle({mode:'practice',habit:'sentinel'}); b.player.y=3;
+  b.enemyPlans=planEnemies(b); assert.equal(b.enemyPlans.ronin1.action,'defend');
+  b.round=2; const plan=planEnemies(b).ronin1; assert.equal(plan.action,'thrust'); assert.deepEqual(plan.destination,{x:5,y:2}); close(plan.facing,b.enemies[0].facing);
+});
+test('sentinel legally repositions to face an opponent behind it', () => {
+  const b=createBattle({mode:'practice',habit:'sentinel'}); b.player.y=1; b.round=2;
+  const plan=planEnemies(b).ronin1; assert.equal(plan.action,'attack'); assert.ok(distance(plan.destination,b.enemies[0])>0); assert.ok(distance(plan.destination,b.enemies[0])<=b.enemies[0].move);
+});
+test('preview geometry checks never mutate state, cost energy or reveal enemy plans', () => {
+  const b=createBattle({mode:'practice'}),snapshot=JSON.stringify(b);
+  for(const action of ['attack','crescent','thrust','heal','defend'] as const) for(const e of b.enemies) inAttackRange(b.player,e,action);
+  assert.equal(JSON.stringify(b),snapshot);
+});
+test('both practice opponents can be defeated through legal play', () => {
+  for(const habit of ['pursuer','sentinel'] as const) {
+    const b=createBattle({mode:'practice',habit});
+    for(let i=0;i<30&&b.phase==='planning';i++) {
+      const target=b.enemies[0];
+      if(distance(target,b.player)>1.5) prepare(b,'attack',clampDestination(b.player,target),Math.atan2(target.y-b.player.y,target.x-b.player.x));
+      else prepare(b,b.player.hp<40&&b.player.energy>=3?'heal':b.player.energy>=3?'crescent':'defend');
+      resolve(b); nextRound(b);
+    }
+    assert.equal(b.phase,'won',habit);
+  }
 });
