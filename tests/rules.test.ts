@@ -178,3 +178,32 @@ test('both practice opponents can be defeated through legal play', () => {
     assert.equal(b.phase,'won',habit);
   }
 });
+
+test('charged enemies expose their guard, then thrust along the locked direction', () => {
+  const battle = createBattle({ mode: 'practice', habit: 'charger' });
+  const act = (action: 'defend' | 'attack') => {
+    assert.equal(selectAction(battle, action), null);
+    assert.equal(commitRound(battle).ok, true);
+    const events = resolveActions(battle);
+    nextRound(battle);
+    return events;
+  };
+  act('defend');
+  const windup = battle.enemyPlans.ronin1;
+  assert.equal(windup.windup, true);
+  assert.equal(act('attack')[0].hits[0].amount, 22);
+  assert.equal(battle.enemyPlans.ronin1.action, 'thrust');
+  assert.equal(battle.enemyPlans.ronin1.facing, windup.facing);
+  assert.equal(act('defend')[1].hits[0].amount, 15);
+  assert.equal(battle.enemies[0].charged, false);
+});
+
+test('practice can opt into school techniques without changing the default rules', () => {
+  assert.equal(createBattle({ mode: 'practice' }).playerTechniques, undefined);
+  const practice = createBattle({ mode: 'practice', school: 'moon', habit: 'charger' });
+  assert.equal(practice.playerTechniques?.school, 'moon');
+  assert.equal(practice.enemies[0].habit, 'charger');
+  const group = createBattle({ mode: 'challenge', school: 'mirror' });
+  assert.equal(group.playerTechniques?.school, 'mirror');
+  assert.equal(group.enemies.length, 3);
+});
